@@ -1,6 +1,6 @@
 param(
     [string]$RouteJson, [switch]$DryRun, [switch]$SelfTest, [switch]$CaptureProbe, [switch]$TraceReturn,
-    [int]$ReferenceWidth, [int]$ReferenceHeight, [int]$ReturnTurnX = 600
+    [int]$ReferenceWidth, [int]$ReferenceHeight, [int]$ReturnTurnX = 600, [switch]$WatchZombies
 )
 
 $ErrorActionPreference = 'Stop'
@@ -96,11 +96,16 @@ public static class RobloxRouteNative {
     }
 
     // Copy physical screen pixels after resolving the client origin in the same coordinate space.
-    private static Bitmap CapturePhysical(IntPtr window, int x, int y, int width, int height) {
+    private static Bitmap CapturePhysical(IntPtr window, int x, int y, int width, int height, bool overview = false) {
         ClientRect bounds;
         if (!GetClientRect(window, out bounds)) throw new InvalidOperationException("Roblox client size is unavailable.");
         int outputWidth = width, outputHeight = height;
-        if (referenceWidth != 0) {
+        if (overview) {
+            width = bounds.Right;
+            height = bounds.Bottom;
+            outputWidth = 360;
+            outputHeight = 270;
+        } else if (referenceWidth != 0) {
             outputWidth = Math.Min(width, referenceWidth - x);
             outputHeight = Math.Min(height, referenceHeight - y);
             int left = ScaleCoordinate(x, referenceWidth, bounds.Right);
@@ -120,7 +125,7 @@ public static class RobloxRouteNative {
             using (var graphics = Graphics.FromImage(bitmap)) {
                 graphics.CopyFromScreen(origin.X, origin.Y, 0, 0, bitmap.Size);
             }
-            if (referenceWidth != 0 && (width != outputWidth || height != outputHeight)) {
+            if ((overview || referenceWidth != 0) && (width != outputWidth || height != outputHeight)) {
                 using (bitmap) return new Bitmap(bitmap, outputWidth, outputHeight);
             }
             return bitmap;
@@ -171,6 +176,104 @@ public static class RobloxRouteNative {
                 Marshal.Copy(IntPtr.Add(data.Scan0, y * data.Stride), pixels, y * frame.Width, frame.Width);
         } finally { frame.UnlockBits(data); }
         return pixels;
+    }
+
+    // Normalize the live client directly to the resolution used for replay calibration.
+    public static int LiveZombieX(IntPtr window) {
+        var previous = SetThreadDpiAwarenessContext(new IntPtr(-4));
+        if (previous == IntPtr.Zero) throw new InvalidOperationException("Physical-pixel mode unavailable.");
+        try {
+            using (var frame = CapturePhysical(window, 0, 0, 360, 270, true)) return ZombieX(frame);
+        } finally { SetThreadDpiAwarenessContext(previous); }
+    }
+
+    // Use the same four-neighbour components for the torso and the bounded head search.
+    private static Rectangle Component(bool[] mask, int width, int seed, int[] queue, out int count) {
+        count = 0;
+        Visit(mask, queue, seed, ref count);
+        int left = seed % width, right = left, top = seed / width, bottom = top;
+        for (int i = 0; i < count; i++) {
+            int pixel = queue[i], x = pixel % width, y = pixel / width;
+            left = Math.Min(left, x); right = Math.Max(right, x);
+            top = Math.Min(top, y); bottom = Math.Max(bottom, y);
+            if (x > 0) Visit(mask, queue, pixel - 1, ref count);
+            if (x + 1 < width) Visit(mask, queue, pixel + 1, ref count);
+            if (pixel >= width) Visit(mask, queue, pixel - width, ref count);
+            if (pixel + width < mask.Length) Visit(mask, queue, pixel + width, ref count);
+        }
+        return Rectangle.FromLTRB(left, top, right + 1, bottom + 1);
+    }
+
+    // The closer green channels on zombie skin separate it from much of the grass.
+    private static bool HeadGreen(int rgb) {
+        int red = (rgb >> 16) & 255, green = (rgb >> 8) & 255, blue = rgb & 255;
+        return green > 95 && green > red + 12 && green > blue + 12 &&
+            Math.Abs(red - blue) < 36 && Math.Min(red, blue) > 60;
+    }
+
+    // Reject unbounded patches of green scenery above a dark trunk.
+    private static bool HasZombieHead(int[] pixels, Rectangle torso) {
+        int w = torso.Width, h = torso.Height, top = torso.Top;
+        int left = Math.Max(0, torso.Left - w), right = Math.Min(359, torso.Right - 1 + w);
+        int upper = Math.Max(0, top - w), lower = Math.Min(269, top + h / 2 + 1);
+        int width = right - left + 1, height = lower - upper + 1;
+        var green = new bool[width * height];
+        var queue = new int[green.Length];
+        for (int y = upper; y <= lower; y++)
+            for (int x = left; x <= right; x++)
+                green[(y - upper) * width + x - left] = HeadGreen(pixels[y * 360 + x]);
+        for (int i = 0; i < green.Length; i++) {
+            if (!green[i]) continue;
+            int count;
+            Rectangle head = Component(green, width, i, queue, out count);
+            if (head.Left == 0 || head.Top == 0 || head.Right == width || head.Bottom == height) continue;
+            int x = left + (head.Left + head.Right - 1) / 2, y = upper + (head.Top + head.Bottom - 1) / 2;
+            if (x >= torso.Left - w / 3 && x <= torso.Right - 1 + w / 3 && y <= top + h / 4 &&
+                y >= top - w * 3 / 4 && count >= 6 && head.Width >= 3 && head.Height >= 3 &&
+                head.Width <= Math.Max(7, w) && head.Height <= Math.Max(7, h * 3 / 4) &&
+                head.Width <= head.Height * 2 && head.Height <= head.Width * 2 &&
+                2 * count >= head.Width * head.Height) return true;
+        }
+        return false;
+    }
+
+    // Return the horizontal bearing of the largest validated torso, or -1 on a clear frame.
+    public static int ZombieX(Bitmap frame) {
+        if (frame.Width != 360 || frame.Height != 270) throw new ArgumentException("Expected a 360x270 scene.");
+        int[] pixels = ReadPixels(frame);
+        var torsoMask = new bool[pixels.Length];
+        for (int y = 73; y < 218; y++) for (int x = 1; x < 359; x++) {
+            int i = y * 360 + x, rgb = pixels[i], r = (rgb >> 16) & 255, g = (rgb >> 8) & 255, b = rgb & 255;
+            torsoMask[i] = r > 38 && r < 148 && r > 1.52 * g && r > 1.62 * b && g < 95;
+        }
+        var queue = new int[pixels.Length];
+        int bestCount = 0, bestX = -1;
+        for (int i = 0; i < torsoMask.Length; i++) {
+            if (!torsoMask[i]) continue;
+            int count;
+            Rectangle torso = Component(torsoMask, 360, i, queue, out count);
+            int w = torso.Width, h = torso.Height;
+            if (count < 100 || count <= bestCount || torso.Top <= 74 || torso.Bottom - 1 >= 217 ||
+                w < 3 || h < 4 || w > 90 || h > 100 || w > h * 2 || w * 3 < h) continue;
+            int skin = 0, area = 0, head = 0, headArea = 0;
+            for (int y = torso.Top - Math.Min(w, 20); y < Math.Min(torso.Bottom - 1, torso.Top + h / 2 + 1); y++)
+                for (int x = Math.Max(0, torso.Left - w / 2); x <= Math.Min(359, torso.Right - 1 + w / 2); x++) {
+                    int rgb = pixels[y * 360 + x], r = (rgb >> 16) & 255, g = (rgb >> 8) & 255, b = rgb & 255;
+                    area++;
+                    if (g > 68 && g > r + 11 && g > b + 8 && g < r + 100 && b > 35 && r > 40) skin++;
+                }
+            if (skin < 5 || skin * 9 < area) continue;
+            for (int y = torso.Top - Math.Max(4, w / 2); y <= torso.Top; y++)
+                for (int x = torso.Left + w / 5; x < torso.Right - w / 5; x++) {
+                    headArea++;
+                    if (HeadGreen(pixels[y * 360 + x])) head++;
+                }
+            if (head >= 4 && head * 5 >= headArea && HasZombieHead(pixels, torso)) {
+                bestCount = count;
+                bestX = (torso.Left + torso.Right - 1) / 2;
+            }
+        }
+        return bestX;
     }
 
     // Sample world pixels outside the avatar and HUD to estimate movement from consecutive views.
@@ -505,6 +608,9 @@ $lastMarker = $null
 $lastCanRegion = $null
 $lastCanPoint = $null
 $reverseKey = @{ w = 's'; s = 'w'; a = 'd'; d = 'a'; shift = 'shift' }
+$watchThreats = -not $DryRun -and ($WatchZombies -or @($route | Where-Object { $_.healthRegion }).Count -gt 0)
+$threatClock = [Diagnostics.Stopwatch]::StartNew()
+$threat = @{ nextSample = 0L; firstSeen = -1L; escapes = 0; samples = 0; retraceInvalid = $false }
 
 # Release outgoing keys before issuing a correction or ending the route.
 function Set-HeldKeys([string[]]$Next) {
@@ -524,6 +630,36 @@ function Set-HeldKeys([string[]]$Next) {
     }
 }
 
+# Two observations within the replay-tested window interrupt navigation. Resume using fresh scene cues.
+function Invoke-ZombieEvasion([string]$Phase) {
+    $sampleAt = $threatClock.ElapsedMilliseconds
+    if (-not $watchThreats -or $sampleAt -lt $threat.nextSample) { return $false }
+    $threat.nextSample = $sampleAt + 85
+    $bearing = [RobloxRouteNative]::LiveZombieX($window)
+    $threat.samples++
+    if ($bearing -lt 0) { return $false }
+    if ($threat.firstSeen -lt 0 -or $sampleAt - $threat.firstSeen -gt 300) {
+        $threat.firstSeen = $sampleAt
+        return $false
+    }
+    $side = 'a'
+    if ($bearing -le 180) { $side = 'd' }
+    if ([RobloxRouteNative]::GetForegroundWindow() -ne $window) { throw 'Roblox lost foreground focus.' }
+    Set-HeldKeys @($side, 's', 'shift', 'space')
+    $sentAt = $threatClock.ElapsedMilliseconds
+    try {
+        Write-Host "Zombie evasion: phase=$Phase firstFrameMs=$($threat.firstSeen) confirmedFrameMs=$sampleAt keysSentMs=$sentAt x=$bearing side=$side"
+        while ($threatClock.ElapsedMilliseconds - $sentAt -lt 700) {
+            if ([RobloxRouteNative]::GetForegroundWindow() -ne $window) { throw 'Roblox lost foreground focus.' }
+            Start-Sleep -Milliseconds 15
+        }
+    } finally { Set-HeldKeys @() }
+    $threat.firstSeen = -1L
+    $threat.escapes++
+    $threat.retraceInvalid = $true
+    return $true
+}
+
 try {
     foreach ($step in $route) {
         if ($step.action -eq 'clearGenerator') {
@@ -536,6 +672,7 @@ try {
             $departureClock = [Diagnostics.Stopwatch]::StartNew()
             while ($departureClock.ElapsedMilliseconds -lt $duration) {
                 if ([RobloxRouteNative]::GetForegroundWindow() -ne $window) { throw 'Roblox lost foreground focus.' }
+                if (Invoke-ZombieEvasion $step.name) { break }
                 Start-Sleep -Milliseconds 15
             }
             Set-HeldKeys @()
@@ -545,6 +682,10 @@ try {
         }
         if ($step.action -eq 'returnPath') {
             if ($DryRun) { continue }
+            if ($threat.retraceInvalid) {
+                [pscustomobject]@{ Step = $step.name; ReversedSegments = 0; ReplayInterrupted = $true; ElapsedMs = 0 }
+                continue
+            }
             if ($outbound.Count -eq 0) { throw 'No outbound movement was recorded.' }
             $returnClock = [Diagnostics.Stopwatch]::StartNew()
             $replayedSegments = 0
@@ -561,6 +702,7 @@ try {
                 while ($segmentClock.ElapsedMilliseconds -lt $segment.Duration) {
                     if ([RobloxRouteNative]::GetForegroundWindow() -ne $window) { throw 'Roblox lost foreground focus.' }
                     $now = $returnClock.ElapsedMilliseconds
+                    if (Invoke-ZombieEvasion $step.name) { $replayInterrupted = $true; break }
                     if ($step.recoveryRegion -and $now - $motionAt -ge 120) {
                         $probe = $step.recoveryRegion
                         $world = [RobloxRouteNative]::Capture($window, $probe.x, $probe.y, $probe.width, $probe.height)
@@ -625,6 +767,14 @@ try {
             $timeout = [Math]::Min($limit, [int]$step.timeoutMs)
             while ($clock.ElapsedMilliseconds -lt $timeout) {
                 if ([RobloxRouteNative]::GetForegroundWindow() -ne $window) { throw 'Roblox lost foreground focus.' }
+                if (($trackingMarker -or $followingTrail -or $aligningGenerator) -and (Invoke-ZombieEvasion $step.name)) {
+                    $motionSample = $null
+                    $quietSince = -1
+                    $detourUntil = $detourBackUntil = $escapeUntil = 0
+                    $turnedForTrail = $false
+                    $segmentStart = $clock.ElapsedMilliseconds
+                    continue
+                }
                 $frame = [RobloxRouteNative]::Capture($window, $region.x, $region.y, $region.width, $region.height)
                 try {
                     if ($trackingMarker) { $score, $x, $y = [RobloxRouteNative]::FindFuelMarker($frame) }
@@ -804,6 +954,6 @@ try {
     $routeClock.Stop()
     Set-HeldKeys @()
     if (-not $DryRun) {
-        [pscustomobject]@{ Summary = 'Movement input to final confirmation'; DeliveryConfirmed = $deliveryConfirmed; ElapsedMs = $routeClock.ElapsedMilliseconds }
+        [pscustomobject]@{ Summary = 'Movement input to final confirmation'; DeliveryConfirmed = $deliveryConfirmed; ElapsedMs = $routeClock.ElapsedMilliseconds; ThreatFrames = $threat.samples; ZombieEvasions = $threat.escapes }
     }
 }
