@@ -1,6 +1,6 @@
 ---
 name: wjf-modeling
-description: 凡涉及独立或精细 3D 建模需求（模型、道具、武器、建筑、角色等，不含简单白盒占位几何体）时使用此 Skill。条件允许时统一执行「Antigravity 出需求与示意图 → 调用 Codex CLI（Astra 6.3 High）+ Blender MCP 建模 → Antigravity 视觉验收与返工」闭环工作流。
+description: 独立或精细 3D 建模（模型、道具、武器、建筑、角色等，不含简单白盒占位几何体）。条件允许时统一执行「Antigravity 出需求与示意图 → 调用 Codex CLI（Astra 6.3 High）+ Blender MCP 建模 → Antigravity 视觉验收与返工」闭环工作流。
 ---
 
 # WJF Modeling（Antigravity + Codex CLI + Blender MCP 建模工作流）
